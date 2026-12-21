@@ -387,12 +387,15 @@ def dsa_indexer_det_topk_paged(
     candidate_blocks: Optional[torch.Tensor] = None,
     candidate_block_size: int = 8,
     candidate_out: Optional[torch.Tensor] = None,
+    candidate_scratch: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """The paged form (see flashinfer.dsa_indexer.dsa_indexer_det_topk).
 
     q ``[B, next_n, H, 128]`` e4m3, or packed MXFP4 ``[B, next_n, H, 64]`` with
     ``q_scale [B, next_n, H]``; ``context_lens [B, next_n]``; ``max_context_len``
     bounds every row's keys (not checked on the device) and fixes the launches.
+    In candidate mode, optional scratch receives compact FP32 logits, sorted
+    int32 block IDs and int32 per-row virtual lengths.
     """
     fp4 = q_scale is not None
     if q.dim() != 4:
@@ -499,6 +502,42 @@ def dsa_indexer_det_topk_paged(
                 f"candidate blocks * candidate_block_size must be at most {_row_sel_keys()}"
             )
         scan_len = min(scan_len, cand.shape[1] * bs)
+    if candidate_scratch is not None:
+        if cand is None:
+            raise ValueError("candidate_scratch requires candidate_blocks")
+        compact, sorted_blocks, virtual_lens = candidate_scratch
+        if (
+            compact.device != dev
+            or compact.dtype != torch.float32
+            or compact.ndim != 2
+            or compact.shape[0] != num_rows
+            or compact.shape[1] < scan_len
+            or not compact.is_contiguous()
+            or compact.shape[1] % 4
+            or sorted_blocks.device != dev
+            or sorted_blocks.dtype != torch.int32
+            or sorted_blocks.shape != cand.shape
+            or not sorted_blocks.is_contiguous()
+            or virtual_lens.device != dev
+            or virtual_lens.dtype != torch.int32
+            or virtual_lens.shape != (num_rows,)
+            or not virtual_lens.is_contiguous()
+        ):
+            raise ValueError(
+                "invalid compact logits, sorted blocks or row lengths scratch"
+            )
+    else:
+        compact = None
+        sorted_blocks = (
+            None
+            if cand is None
+            else torch.empty_like(cand, memory_format=torch.contiguous_format)
+        )
+        virtual_lens = (
+            None
+            if cand is None
+            else torch.empty(num_rows, dtype=torch.int32, device=dev)
+        )
     indices, scores = _outputs(indices, scores, return_scores, num_rows, top_k, dev)
     if num_rows == 0:
         return indices, scores
@@ -529,15 +568,13 @@ def dsa_indexer_det_topk_paged(
         q_scale,
         indices,
         scores,
-        _decode_logits(dev, num_rows, scan_len),
+        _decode_logits(dev, num_rows, scan_len) if compact is None else compact,
         _decode_long_ws(dev, num_rows) if scan_len > _row_sel_keys() else None,
         device_support_pdl(dev) if enable_pdl is None else bool(enable_pdl),
         cand,
         bs.bit_length() - 1,
-        None
-        if cand is None
-        else torch.empty_like(cand, memory_format=torch.contiguous_format),
-        None if cand is None else torch.empty(num_rows, dtype=torch.int32, device=dev),
+        sorted_blocks,
+        virtual_lens,
         candidate_out,
         None
         if candidate_out is None
