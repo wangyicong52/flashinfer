@@ -1164,7 +1164,7 @@ def _tk300_tuning_enabled() -> bool:
     from ...jit.cpp_ext import get_cuda_version
 
     version = get_cuda_version()
-    return (version.major, version.minor) == (13, 0)
+    return (version.major, version.minor) >= (13, 0)
 
 
 def _tk300_decode_body(call: _DecodeCall) -> int:
