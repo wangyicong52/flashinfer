@@ -1064,6 +1064,7 @@ class _DecodeCall:
     extra_topk_length: Optional[torch.Tensor]
     attn_sink: Optional[torch.Tensor]
     plan: _Plan
+    auto_variant: bool
 
 
 def _prepare_decode(
@@ -1154,6 +1155,7 @@ def _prepare_decode(
         extra_topk_length=extra_topk_length,
         attn_sink=attn_sink,
         plan=plan,
+        auto_variant=variant is None,
     )
 
 
@@ -1169,10 +1171,10 @@ def _tk300_tuning_enabled() -> bool:
 
 def _tk300_decode_body(call: _DecodeCall) -> int:
     q, plan = call.q, call.plan
-    # -2 is the dedicated body in the local binding. Keep the manifest's
-    # stock variant, split layout and merge body for all other calls.
+    # CUDA 13.2 can pick a different stock body on the 110-SM TK300.
+    # The tuned binding needs the same split layout and merge body in either case.
     if (
-        (plan.decode_body, plan.merge_body) == (74, 7)
+        plan.merge_body == 7
         and (q.shape[0], plan.chunks_per_block, plan.num_splits)
         in ((32, 3, 4), (40, 10, 1))
         and tuple(q.shape[1:]) == (64, 512)
@@ -1183,6 +1185,10 @@ def _tk300_decode_body(call: _DecodeCall) -> int:
         and (call.extra_page_size, call.extra_page_stride) == (1, 288)
         and _tk300_tuning_enabled()
         and torch.cuda.get_device_capability(q.device) == (12, 0)
+        and (
+            plan.decode_body == 74
+            or (call.auto_variant and _device_facts(q.device).num_sms == 110)
+        )
     ):
         return -2
     return plan.decode_body
