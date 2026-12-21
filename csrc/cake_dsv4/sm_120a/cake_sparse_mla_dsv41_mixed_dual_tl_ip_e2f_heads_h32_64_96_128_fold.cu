@@ -119,6 +119,14 @@ __device__ __forceinline__ uint32_t cvt_bf16x2_e4m3x2(uint16_t src) {
     return dst;
 }
 
+// unpack_word always represents FP4 as BF16 multiplied by 2^-112,
+// independent of the toolchain's native conversion support.
+__device__ __forceinline__ uint32_t unpack_word_scale(uint16_t src) {
+    uint32_t scale = cvt_bf16x2_e4m3x2(src);
+    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(scale) : "r"(scale), "r"(0x77807780u));
+    return scale;
+}
+
 __device__ __forceinline__ uint32_t cvt_bf16x2_e4m3x2_p112(uint16_t src) {
     uint32_t dst;
 #if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
@@ -2257,7 +2265,7 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                                 asm("prmt.b32 %0, %1, %2, %3;" : "=r"(pair_0)
                                     : "r"(_kv_u32_reg_17[0]), "r"(_kv_u32_reg_17[1]),
                                       "r"(0x40 + 0x11 * tid_1));
-                                scale_0 = cvt_bf16x2_e4m3x2_p112((uint16_t)pair_0);
+                                scale_0 = unpack_word_scale((uint16_t)pair_0);
 
                             {
                                 uint32_t scale, k[8];
@@ -2492,7 +2500,7 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                                 asm("prmt.b32 %0, %1, %2, %3;" : "=r"(pair_1)
                                     : "r"(_kv_u32_reg_17[2]), "r"(_kv_u32_reg_17[3]),
                                       "r"(0x40 + 0x11 * tid_1));
-                                scale_1 = cvt_bf16x2_e4m3x2_p112((uint16_t)pair_1);
+                                scale_1 = unpack_word_scale((uint16_t)pair_1);
 
                             {
                                 uint32_t scale, k[8];
@@ -2727,7 +2735,7 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                                 asm("prmt.b32 %0, %1, %2, %3;" : "=r"(pair_2)
                                     : "r"(_kv_u32_reg_17[4]), "r"(_kv_u32_reg_17[5]),
                                       "r"(0x40 + 0x11 * tid_1));
-                                scale_2 = cvt_bf16x2_e4m3x2_p112((uint16_t)pair_2);
+                                scale_2 = unpack_word_scale((uint16_t)pair_2);
 
                             {
                                 uint32_t scale, k[8];
@@ -2962,7 +2970,7 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                                 asm("prmt.b32 %0, %1, %2, %3;" : "=r"(pair_3)
                                     : "r"(_kv_u32_reg_17[6]), "r"(_kv_u32_reg_17[7]),
                                       "r"(0x40 + 0x11 * tid_1));
-                                scale_3 = cvt_bf16x2_e4m3x2_p112((uint16_t)pair_3);
+                                scale_3 = unpack_word_scale((uint16_t)pair_3);
 
                             {
                                 uint32_t scale, k[8];
@@ -3384,7 +3392,7 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                                 uint32_t pair;
                                 asm("prmt.b32 %0, %1, %2, %3;" : "=r"(pair)
                                     : "r"(kv_u32[w]), "r"(kv_u32[w + 8]), "r"(0x40 + 0x11 * (k >> 1)));
-                                uint32_t owned = cvt_bf16x2_e4m3x2_p112((uint16_t)pair);
+                                uint32_t owned = unpack_word_scale((uint16_t)pair);
                             asm("shfl.sync.idx.b32 %0, %1, 0, 0x031f, 0xffffffff;" : "=r"(scp[0]) : "r"(owned));
                             asm("shfl.sync.idx.b32 %0, %1, 4, 0x031f, 0xffffffff;" : "=r"(scp[1]) : "r"(owned));
                             asm("shfl.sync.idx.b32 %0, %1, 8, 0x031f, 0xffffffff;" : "=r"(scp[2]) : "r"(owned));
@@ -3648,7 +3656,7 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                                 uint32_t pair;
                                 asm("prmt.b32 %0, %1, %2, %3;" : "=r"(pair)
                                     : "r"(kv_u32[w]), "r"(kv_u32[w + 8]), "r"(0x40 + 0x11 * (k >> 1)));
-                                uint32_t owned = cvt_bf16x2_e4m3x2_p112((uint16_t)pair);
+                                uint32_t owned = unpack_word_scale((uint16_t)pair);
                             asm("shfl.sync.idx.b32 %0, %1, 0, 0x031f, 0xffffffff;" : "=r"(scp[0]) : "r"(owned));
                             asm("shfl.sync.idx.b32 %0, %1, 4, 0x031f, 0xffffffff;" : "=r"(scp[1]) : "r"(owned));
                             asm("shfl.sync.idx.b32 %0, %1, 8, 0x031f, 0xffffffff;" : "=r"(scp[2]) : "r"(owned));
@@ -3916,7 +3924,7 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                                 uint32_t pair;
                                 asm("prmt.b32 %0, %1, %2, %3;" : "=r"(pair)
                                     : "r"(kv_u32[w]), "r"(kv_u32[w + 8]), "r"(0x40 + 0x11 * (k >> 1)));
-                                uint32_t owned = cvt_bf16x2_e4m3x2_p112((uint16_t)pair);
+                                uint32_t owned = unpack_word_scale((uint16_t)pair);
                             asm("shfl.sync.idx.b32 %0, %1, 0, 0x031f, 0xffffffff;" : "=r"(scp[0]) : "r"(owned));
                             asm("shfl.sync.idx.b32 %0, %1, 4, 0x031f, 0xffffffff;" : "=r"(scp[1]) : "r"(owned));
                             asm("shfl.sync.idx.b32 %0, %1, 8, 0x031f, 0xffffffff;" : "=r"(scp[2]) : "r"(owned));
@@ -4180,7 +4188,7 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                                 uint32_t pair;
                                 asm("prmt.b32 %0, %1, %2, %3;" : "=r"(pair)
                                     : "r"(kv_u32[w]), "r"(kv_u32[w + 8]), "r"(0x40 + 0x11 * (k >> 1)));
-                                uint32_t owned = cvt_bf16x2_e4m3x2_p112((uint16_t)pair);
+                                uint32_t owned = unpack_word_scale((uint16_t)pair);
                             asm("shfl.sync.idx.b32 %0, %1, 0, 0x031f, 0xffffffff;" : "=r"(scp[0]) : "r"(owned));
                             asm("shfl.sync.idx.b32 %0, %1, 4, 0x031f, 0xffffffff;" : "=r"(scp[1]) : "r"(owned));
                             asm("shfl.sync.idx.b32 %0, %1, 8, 0x031f, 0xffffffff;" : "=r"(scp[2]) : "r"(owned));
