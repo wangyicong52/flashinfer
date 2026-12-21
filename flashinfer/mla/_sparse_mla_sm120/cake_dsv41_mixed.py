@@ -61,6 +61,7 @@ Contract (shared with the SM120 ``"sparse"`` backend for this format):
 from __future__ import annotations
 
 import functools
+import os
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Dict, Optional, Sequence, Tuple, Union
@@ -1156,6 +1157,37 @@ def _prepare_decode(
     )
 
 
+@functools.cache
+def _tk300_tuning_enabled() -> bool:
+    if os.environ.get("FLASHINFER_TK300_CAKE_TUNING") != "1":
+        return False
+    from ...jit.cpp_ext import get_cuda_version
+
+    version = get_cuda_version()
+    return (version.major, version.minor) == (13, 0)
+
+
+def _tk300_decode_body(call: _DecodeCall) -> int:
+    q, plan = call.q, call.plan
+    # -2 is the dedicated body in the local binding. Keep the manifest's
+    # stock variant, split layout and merge body for all other calls.
+    if (
+        (plan.decode_body, plan.merge_body) == (74, 7)
+        and (q.shape[0], plan.chunks_per_block, plan.num_splits)
+        in ((32, 3, 4), (40, 10, 1))
+        and tuple(q.shape[1:]) == (64, 512)
+        and call.indices.shape[-1] == 128
+        and call.extra_indices is not None
+        and call.extra_indices.shape[-1] == 512
+        and (call.page_size, call.page_stride) == (1, 528)
+        and (call.extra_page_size, call.extra_page_stride) == (1, 288)
+        and _tk300_tuning_enabled()
+        and torch.cuda.get_device_capability(q.device) == (12, 0)
+    ):
+        return -2
+    return plan.decode_body
+
+
 def _launch_decode(
     call: _DecodeCall,
     output: torch.Tensor,
@@ -1235,7 +1267,7 @@ def _launch_decode(
         call.extra_page_size,
         call.extra_page_stride,
         plan.chunks_per_block,
-        plan.decode_body,
+        _tk300_decode_body(call),
         plan.merge_body,
         plan.hb_major,
         float(sm_scale),

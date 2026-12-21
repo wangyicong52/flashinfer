@@ -122,7 +122,7 @@ def gen_cake_sparse_mla_sm120_dsv41_mixed_module() -> JitSpec:
         supported_major_versions=_SUPPORTED_MAJOR_VERSIONS
     )
     return gen_jit_spec(
-        f"{_FAMILY}_sm120a_{manifest['identity'][:12]}",
+        f"{_FAMILY}_sm120a_{manifest['identity'][:12]}_tk300_v1",
         [source_dir / name for name in manifest["sources"]],
         extra_cuda_cflags=nvcc_flags,
         extra_include_paths=[source_dir],

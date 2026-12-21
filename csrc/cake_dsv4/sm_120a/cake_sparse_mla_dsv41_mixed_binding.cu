@@ -38,6 +38,10 @@
 
 using tvm::ffi::Optional;
 
+namespace cake_sm120_dsv41_mixed::h64::decode_dual_tl_ip_e2f {
+cudaError_t launch_tuned_row_pages(const DecodeArgs&, dim3, cudaStream_t);
+}
+
 namespace {
 
 using namespace cake_sm120_dsv41_mixed;
@@ -60,6 +64,9 @@ struct MergeBody {
 constexpr DecodeBody kDecodeBodies[kNumDecodeBodies] = {
     CAKE_SM120_DSV41_MIXED_FOR_EACH_DECODE_BODY(CAKE_SM120_DSV41_MIXED_DECODE_BODY)};
 #undef CAKE_SM120_DSV41_MIXED_DECODE_BODY
+// Reserved local specialization ID; stock manifest IDs are unchanged.
+constexpr int kTunedRowPages = -2;
+constexpr DecodeBody kTunedBody = {64, 1, 2, &h64::decode_dual_tl_ip_e2f::launch_tuned_row_pages};
 
 #define CAKE_SM120_DSV41_MIXED_MERGE_BODY(H, NS, HEADS) {HEADS, &H::NS::launch},
 constexpr MergeBody kMergeBodies[kNumMergeBodies] = {
@@ -131,11 +138,13 @@ void cake_sparse_mla_sm120_dsv41_mixed_decode(TensorView q, TensorView kv_cache,
   const int64_t heads = q.size(1);
   const DLDevice device = q.device();
   const bool dual = extra_kv_cache.has_value();
-  TVM_FFI_CHECK(decode_body >= 0 && decode_body < kNumDecodeBodies && merge_body >= 0 && merge_body < kNumMergeBodies,
+  const bool tuned = decode_body == kTunedRowPages;
+  TVM_FFI_CHECK((tuned || (decode_body >= 0 && decode_body < kNumDecodeBodies)) &&
+                    merge_body >= 0 && merge_body < kNumMergeBodies,
                 ValueError)
       << "decode_body " << decode_body << " / merge_body " << merge_body << " outside this export's " << kNumDecodeBodies
       << " decode / " << kNumMergeBodies << " merge bodies";
-  const DecodeBody& body = kDecodeBodies[decode_body];
+  const DecodeBody& body = tuned ? kTunedBody : kDecodeBodies[decode_body];
   const MergeBody& merge_kernel = kMergeBodies[merge_body];
   TVM_FFI_CHECK(body.heads == heads && (body.dual != 0) == dual && merge_kernel.heads == heads, ValueError)
       << "decode body " << decode_body << " (" << body.heads << " heads, " << (body.dual ? "dual" : "main-only")
@@ -162,6 +171,12 @@ void cake_sparse_mla_sm120_dsv41_mixed_decode(TensorView q, TensorView kv_cache,
   TVM_FFI_CHECK(chunks_per_block >= 1 && chunks_per_block <= kMaxChunksPerBlock, ValueError)
       << "chunks_per_block must be in [1, " << kMaxChunksPerBlock << "], got " << chunks_per_block;
   const int64_t num_splits = (chunks + chunks_per_block - 1) / chunks_per_block;
+  TVM_FFI_CHECK(!tuned || (merge_body == 7 && topk == 128 && extra_topk == 512 &&
+                          page_size == 1 && extra_page_size == 1 &&
+                          page_stride_bytes == 528 && extra_page_stride_bytes == 288 &&
+                          ((tokens == 32 && chunks_per_block == 3 && num_splits == 4) ||
+                           (tokens == 40 && chunks_per_block == 10 && num_splits == 1))), ValueError)
+      << "tuned Cake body requires the H64 TK300 row-page geometry and split plan";
   const float* sink = nullptr;
   if (attn_sink.has_value()) {
     const TensorView& s = attn_sink.value();

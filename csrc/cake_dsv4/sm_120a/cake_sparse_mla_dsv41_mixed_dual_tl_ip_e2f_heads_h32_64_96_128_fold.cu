@@ -41,6 +41,26 @@ namespace cake_sm120_dsv41_mixed {
 
 namespace fold_dual_tl_ip_e2f_heads_h32_64_96_128 {
 
+
+template<bool QK>
+__device__ __forceinline__ void unpack_word(uint32_t x, uint32_t &a,
+                                            uint32_t &b, uint32_t &c, uint32_t &d) {
+    unsigned mag = x & 0x77777777u;
+    unsigned se = ((x >> 1) & 0x77777777u) | (x & 0x11111111u);
+    #pragma unroll
+    for (int h = 0; h != 2; ++h) {
+        unsigned lo, hi, v0, v1;
+        asm("prmt.b32 %0, %1, %2, %3;" : "=r"(lo)
+            : "r"(0xc0800000u), "r"(0xc0804000u), "r"(mag >> (16*h)));
+        asm("prmt.b32 %0, %1, %2, %3;" : "=r"(hi)
+            : "r"(0x08080700u), "r"(0x88888780u), "r"(se >> (16*h)));
+        asm("prmt.b32 %0, %1, %2, %3;" : "=r"(v0)
+            : "r"(lo), "r"(hi), "n"(QK ? 0x5140 : 0x6240));
+        asm("prmt.b32 %0, %1, %2, %3;" : "=r"(v1)
+            : "r"(lo), "r"(hi), "n"(QK ? 0x7362 : 0x7351));
+        if (h == 0) { a = v0; b = v1; } else { c = v0; d = v1; }
+    }
+}
 __device__ __forceinline__ int make_warp_uniform(int x) {
     int result;
     asm volatile("shfl.sync.idx.b32 %0, %1, 0, 0x1F, 0xFFFFFFFF;"
@@ -232,10 +252,16 @@ __device__ __forceinline__ void mul_f32x2_inplace(float2* a, float2 b) {
 
 namespace fold {
 
-template <int kHeads>
+template <int kHeads, bool kTunedRowPages = false>
 __global__ __launch_bounds__(384, 1) void
 decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* __restrict__ indices, uint8_t* __restrict__ extra_kv_cache, int* __restrict__ extra_indices, int* __restrict__ topk_length, int* __restrict__ extra_topk_length, float* __restrict__ attn_sink, __nv_bfloat16* __restrict__ output, float* __restrict__ out_lse, __nv_bfloat16* __restrict__ mid_out, float* __restrict__ mid_lse, int topk, int extra_topk, int page_size, long long page_stride_bytes, int extra_page_size, long long extra_page_stride_bytes, int scratch_split_stride, int chunks_per_block, float sm_scale, float lse_scale, int write_direct, int hb_major)
 {
+    if constexpr (kTunedRowPages) {
+        page_size = extra_page_size = 1;
+        page_stride_bytes = 528;
+        extra_page_stride_bytes = 288;
+    }
+
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
     const int lane = tid % 32;
@@ -2225,6 +2251,29 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                             for (int _lr = 0; _lr < 2; _lr++)
                                 _kv_u32_reg_18[_lr] = _smem_ptr[((int)m_stage * 4352 + kextra_w + (((fgh ^ 0) << 1 | hx) << 2)) + _lr];
                         }
+                        uint32_t scale_0;
+                        if constexpr (kTunedRowPages) {
+                            uint32_t pair_0;
+                                asm("prmt.b32 %0, %1, %2, %3;" : "=r"(pair_0)
+                                    : "r"(_kv_u32_reg_17[0]), "r"(_kv_u32_reg_17[1]),
+                                      "r"(0x40 + 0x11 * tid_1));
+                                scale_0 = cvt_bf16x2_e4m3x2_p112((uint16_t)pair_0);
+
+                            {
+                                uint32_t scale, k[8];
+                                asm("prmt.b32 %0, %1, %1, 0x1010;" : "=r"(scale) : "r"(scale_0));
+                                unpack_word<true>(_kv_u32_reg_18[0], k[0], k[1], k[2], k[3]);
+                                unpack_word<true>(_kv_u32_reg_18[1], k[4], k[5], k[6], k[7]);
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[0]) : "r"(k[0]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[1]) : "r"(k[1]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[2]) : "r"(k[2]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[3]) : "r"(k[3]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[4]) : "r"(k[4]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[5]) : "r"(k[5]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[6]) : "r"(k[6]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[7]) : "r"(k[7]), "r"(scale));
+                            }
+                        } else {
                         uint32_t _bfe_u32_8;
                         asm volatile("bfe.u32 %0, %1, %2, %3;" : "=r"(_bfe_u32_8) : "r"(_kv_u32_reg_17[0]), "r"((unsigned int)(tid_1 << 3)), "r"((unsigned int)8));
                         uint32_t _fp4_dequant_block16_bf16_0[8];
@@ -2275,6 +2324,7 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                         kb[5] = _fp4_dequant_block16_bf16_0[5];
                         kb[6] = _fp4_dequant_block16_bf16_0[6];
                         kb[7] = _fp4_dequant_block16_bf16_0[7];
+                        }
                         unsigned int _q_u32_reg_32[4];
                         {
                             const unsigned int* _smem_ptr = reinterpret_cast<const unsigned int*>(q_u32);
@@ -2322,6 +2372,22 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                             for (int _lr = 0; _lr < 2; _lr++)
                                 _kv_u32_reg_19[_lr] = _smem_ptr[((int)m_stage * 4352 + kextra_w + (((fgh ^ 1) << 1 | hx) << 2)) + _lr];
                         }
+                        if constexpr (kTunedRowPages) {
+                            {
+                                uint32_t scale, k[8];
+                                asm("prmt.b32 %0, %1, %1, 0x3232;" : "=r"(scale) : "r"(scale_0));
+                                unpack_word<true>(_kv_u32_reg_19[0], k[0], k[1], k[2], k[3]);
+                                unpack_word<true>(_kv_u32_reg_19[1], k[4], k[5], k[6], k[7]);
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[0]) : "r"(k[0]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[1]) : "r"(k[1]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[2]) : "r"(k[2]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[3]) : "r"(k[3]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[4]) : "r"(k[4]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[5]) : "r"(k[5]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[6]) : "r"(k[6]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[7]) : "r"(k[7]), "r"(scale));
+                            }
+                        } else {
                         uint32_t _bfe_u32_9;
                         asm volatile("bfe.u32 %0, %1, %2, %3;" : "=r"(_bfe_u32_9) : "r"(_kv_u32_reg_17[1]), "r"((unsigned int)(tid_1 << 3)), "r"((unsigned int)8));
                         uint32_t _fp4_dequant_block16_bf16_1[8];
@@ -2372,6 +2438,7 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                         kb[5] = _fp4_dequant_block16_bf16_1[5];
                         kb[6] = _fp4_dequant_block16_bf16_1[6];
                         kb[7] = _fp4_dequant_block16_bf16_1[7];
+                        }
                         unsigned int _q_u32_reg_36[4];
                         {
                             const unsigned int* _smem_ptr = reinterpret_cast<const unsigned int*>(q_u32);
@@ -2419,6 +2486,29 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                             for (int _lr = 0; _lr < 2; _lr++)
                                 _kv_u32_reg_20[_lr] = _smem_ptr[((int)m_stage * 4352 + kextra_w + (((fgh ^ 2) << 1 | hx) << 2)) + _lr];
                         }
+                        uint32_t scale_1;
+                        if constexpr (kTunedRowPages) {
+                            uint32_t pair_1;
+                                asm("prmt.b32 %0, %1, %2, %3;" : "=r"(pair_1)
+                                    : "r"(_kv_u32_reg_17[2]), "r"(_kv_u32_reg_17[3]),
+                                      "r"(0x40 + 0x11 * tid_1));
+                                scale_1 = cvt_bf16x2_e4m3x2_p112((uint16_t)pair_1);
+
+                            {
+                                uint32_t scale, k[8];
+                                asm("prmt.b32 %0, %1, %1, 0x1010;" : "=r"(scale) : "r"(scale_1));
+                                unpack_word<true>(_kv_u32_reg_20[0], k[0], k[1], k[2], k[3]);
+                                unpack_word<true>(_kv_u32_reg_20[1], k[4], k[5], k[6], k[7]);
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[0]) : "r"(k[0]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[1]) : "r"(k[1]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[2]) : "r"(k[2]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[3]) : "r"(k[3]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[4]) : "r"(k[4]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[5]) : "r"(k[5]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[6]) : "r"(k[6]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[7]) : "r"(k[7]), "r"(scale));
+                            }
+                        } else {
                         uint32_t _bfe_u32_10;
                         asm volatile("bfe.u32 %0, %1, %2, %3;" : "=r"(_bfe_u32_10) : "r"(_kv_u32_reg_17[2]), "r"((unsigned int)(tid_1 << 3)), "r"((unsigned int)8));
                         uint32_t _fp4_dequant_block16_bf16_2[8];
@@ -2469,6 +2559,7 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                         kb[5] = _fp4_dequant_block16_bf16_2[5];
                         kb[6] = _fp4_dequant_block16_bf16_2[6];
                         kb[7] = _fp4_dequant_block16_bf16_2[7];
+                        }
                         unsigned int _q_u32_reg_40[4];
                         {
                             const unsigned int* _smem_ptr = reinterpret_cast<const unsigned int*>(q_u32);
@@ -2516,6 +2607,22 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                             for (int _lr = 0; _lr < 2; _lr++)
                                 _kv_u32_reg_21[_lr] = _smem_ptr[((int)m_stage * 4352 + kextra_w + (((fgh ^ 3) << 1 | hx) << 2)) + _lr];
                         }
+                        if constexpr (kTunedRowPages) {
+                            {
+                                uint32_t scale, k[8];
+                                asm("prmt.b32 %0, %1, %1, 0x3232;" : "=r"(scale) : "r"(scale_1));
+                                unpack_word<true>(_kv_u32_reg_21[0], k[0], k[1], k[2], k[3]);
+                                unpack_word<true>(_kv_u32_reg_21[1], k[4], k[5], k[6], k[7]);
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[0]) : "r"(k[0]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[1]) : "r"(k[1]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[2]) : "r"(k[2]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[3]) : "r"(k[3]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[4]) : "r"(k[4]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[5]) : "r"(k[5]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[6]) : "r"(k[6]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[7]) : "r"(k[7]), "r"(scale));
+                            }
+                        } else {
                         uint32_t _bfe_u32_11;
                         asm volatile("bfe.u32 %0, %1, %2, %3;" : "=r"(_bfe_u32_11) : "r"(_kv_u32_reg_17[3]), "r"((unsigned int)(tid_1 << 3)), "r"((unsigned int)8));
                         uint32_t _fp4_dequant_block16_bf16_3[8];
@@ -2566,6 +2673,7 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                         kb[5] = _fp4_dequant_block16_bf16_3[5];
                         kb[6] = _fp4_dequant_block16_bf16_3[6];
                         kb[7] = _fp4_dequant_block16_bf16_3[7];
+                        }
                         unsigned int _q_u32_reg_44[4];
                         {
                             const unsigned int* _smem_ptr = reinterpret_cast<const unsigned int*>(q_u32);
@@ -2613,6 +2721,29 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                             for (int _lr = 0; _lr < 2; _lr++)
                                 _kv_u32_reg_22[_lr] = _smem_ptr[((int)m_stage * 4352 + kextra_w + (((fgh ^ 4) << 1 | hx) << 2)) + _lr];
                         }
+                        uint32_t scale_2;
+                        if constexpr (kTunedRowPages) {
+                            uint32_t pair_2;
+                                asm("prmt.b32 %0, %1, %2, %3;" : "=r"(pair_2)
+                                    : "r"(_kv_u32_reg_17[4]), "r"(_kv_u32_reg_17[5]),
+                                      "r"(0x40 + 0x11 * tid_1));
+                                scale_2 = cvt_bf16x2_e4m3x2_p112((uint16_t)pair_2);
+
+                            {
+                                uint32_t scale, k[8];
+                                asm("prmt.b32 %0, %1, %1, 0x1010;" : "=r"(scale) : "r"(scale_2));
+                                unpack_word<true>(_kv_u32_reg_22[0], k[0], k[1], k[2], k[3]);
+                                unpack_word<true>(_kv_u32_reg_22[1], k[4], k[5], k[6], k[7]);
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[0]) : "r"(k[0]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[1]) : "r"(k[1]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[2]) : "r"(k[2]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[3]) : "r"(k[3]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[4]) : "r"(k[4]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[5]) : "r"(k[5]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[6]) : "r"(k[6]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[7]) : "r"(k[7]), "r"(scale));
+                            }
+                        } else {
                         uint32_t _bfe_u32_12;
                         asm volatile("bfe.u32 %0, %1, %2, %3;" : "=r"(_bfe_u32_12) : "r"(_kv_u32_reg_17[4]), "r"((unsigned int)(tid_1 << 3)), "r"((unsigned int)8));
                         uint32_t _fp4_dequant_block16_bf16_4[8];
@@ -2663,6 +2794,7 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                         kb[5] = _fp4_dequant_block16_bf16_4[5];
                         kb[6] = _fp4_dequant_block16_bf16_4[6];
                         kb[7] = _fp4_dequant_block16_bf16_4[7];
+                        }
                         unsigned int _q_u32_reg_48[4];
                         {
                             const unsigned int* _smem_ptr = reinterpret_cast<const unsigned int*>(q_u32);
@@ -2710,6 +2842,22 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                             for (int _lr = 0; _lr < 2; _lr++)
                                 _kv_u32_reg_23[_lr] = _smem_ptr[((int)m_stage * 4352 + kextra_w + (((fgh ^ 5) << 1 | hx) << 2)) + _lr];
                         }
+                        if constexpr (kTunedRowPages) {
+                            {
+                                uint32_t scale, k[8];
+                                asm("prmt.b32 %0, %1, %1, 0x3232;" : "=r"(scale) : "r"(scale_2));
+                                unpack_word<true>(_kv_u32_reg_23[0], k[0], k[1], k[2], k[3]);
+                                unpack_word<true>(_kv_u32_reg_23[1], k[4], k[5], k[6], k[7]);
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[0]) : "r"(k[0]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[1]) : "r"(k[1]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[2]) : "r"(k[2]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[3]) : "r"(k[3]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[4]) : "r"(k[4]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[5]) : "r"(k[5]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[6]) : "r"(k[6]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[7]) : "r"(k[7]), "r"(scale));
+                            }
+                        } else {
                         uint32_t _bfe_u32_13;
                         asm volatile("bfe.u32 %0, %1, %2, %3;" : "=r"(_bfe_u32_13) : "r"(_kv_u32_reg_17[5]), "r"((unsigned int)(tid_1 << 3)), "r"((unsigned int)8));
                         uint32_t _fp4_dequant_block16_bf16_5[8];
@@ -2760,6 +2908,7 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                         kb[5] = _fp4_dequant_block16_bf16_5[5];
                         kb[6] = _fp4_dequant_block16_bf16_5[6];
                         kb[7] = _fp4_dequant_block16_bf16_5[7];
+                        }
                         unsigned int _q_u32_reg_52[4];
                         {
                             const unsigned int* _smem_ptr = reinterpret_cast<const unsigned int*>(q_u32);
@@ -2807,6 +2956,29 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                             for (int _lr = 0; _lr < 2; _lr++)
                                 _kv_u32_reg_24[_lr] = _smem_ptr[((int)m_stage * 4352 + kextra_w + (((fgh ^ 6) << 1 | hx) << 2)) + _lr];
                         }
+                        uint32_t scale_3;
+                        if constexpr (kTunedRowPages) {
+                            uint32_t pair_3;
+                                asm("prmt.b32 %0, %1, %2, %3;" : "=r"(pair_3)
+                                    : "r"(_kv_u32_reg_17[6]), "r"(_kv_u32_reg_17[7]),
+                                      "r"(0x40 + 0x11 * tid_1));
+                                scale_3 = cvt_bf16x2_e4m3x2_p112((uint16_t)pair_3);
+
+                            {
+                                uint32_t scale, k[8];
+                                asm("prmt.b32 %0, %1, %1, 0x1010;" : "=r"(scale) : "r"(scale_3));
+                                unpack_word<true>(_kv_u32_reg_24[0], k[0], k[1], k[2], k[3]);
+                                unpack_word<true>(_kv_u32_reg_24[1], k[4], k[5], k[6], k[7]);
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[0]) : "r"(k[0]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[1]) : "r"(k[1]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[2]) : "r"(k[2]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[3]) : "r"(k[3]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[4]) : "r"(k[4]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[5]) : "r"(k[5]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[6]) : "r"(k[6]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[7]) : "r"(k[7]), "r"(scale));
+                            }
+                        } else {
                         uint32_t _bfe_u32_14;
                         asm volatile("bfe.u32 %0, %1, %2, %3;" : "=r"(_bfe_u32_14) : "r"(_kv_u32_reg_17[6]), "r"((unsigned int)(tid_1 << 3)), "r"((unsigned int)8));
                         uint32_t _fp4_dequant_block16_bf16_6[8];
@@ -2857,6 +3029,7 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                         kb[5] = _fp4_dequant_block16_bf16_6[5];
                         kb[6] = _fp4_dequant_block16_bf16_6[6];
                         kb[7] = _fp4_dequant_block16_bf16_6[7];
+                        }
                         unsigned int _q_u32_reg_56[4];
                         {
                             const unsigned int* _smem_ptr = reinterpret_cast<const unsigned int*>(q_u32);
@@ -2904,6 +3077,22 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                             for (int _lr = 0; _lr < 2; _lr++)
                                 _kv_u32_reg_25[_lr] = _smem_ptr[((int)m_stage * 4352 + kextra_w + (((fgh ^ 7) << 1 | hx) << 2)) + _lr];
                         }
+                        if constexpr (kTunedRowPages) {
+                            {
+                                uint32_t scale, k[8];
+                                asm("prmt.b32 %0, %1, %1, 0x3232;" : "=r"(scale) : "r"(scale_3));
+                                unpack_word<true>(_kv_u32_reg_25[0], k[0], k[1], k[2], k[3]);
+                                unpack_word<true>(_kv_u32_reg_25[1], k[4], k[5], k[6], k[7]);
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[0]) : "r"(k[0]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[1]) : "r"(k[1]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[2]) : "r"(k[2]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[3]) : "r"(k[3]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[4]) : "r"(k[4]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[5]) : "r"(k[5]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[6]) : "r"(k[6]), "r"(scale));
+                            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(kb[7]) : "r"(k[7]), "r"(scale));
+                            }
+                        } else {
                         uint32_t _bfe_u32_15;
                         asm volatile("bfe.u32 %0, %1, %2, %3;" : "=r"(_bfe_u32_15) : "r"(_kv_u32_reg_17[7]), "r"((unsigned int)(tid_1 << 3)), "r"((unsigned int)8));
                         uint32_t _fp4_dequant_block16_bf16_7[8];
@@ -2954,6 +3143,7 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                         kb[5] = _fp4_dequant_block16_bf16_7[5];
                         kb[6] = _fp4_dequant_block16_bf16_7[6];
                         kb[7] = _fp4_dequant_block16_bf16_7[7];
+                        }
                         unsigned int _q_u32_reg_60[4];
                         {
                             const unsigned int* _smem_ptr = reinterpret_cast<const unsigned int*>(q_u32);
@@ -3187,6 +3377,24 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                             : "=r"(pa[0]), "=r"(pa[1]), "=r"(pa[2]), "=r"(pa[3])
                             : "r"(p_u8_addr + (unsigned int)p_base_byte + (unsigned int)((chunk_1 * 2 + hs_1 & 1) * 1280) + (unsigned int)((lane_0 & 15) * 80) + (unsigned int)((lane_0 >> 4 & 1) * 16))
                             : "memory");
+                        if constexpr (kTunedRowPages) {
+                            {
+                                int k = lane_0 >> 2;
+                                int w = (int)m_stage * 4352 + psx_w + 0 + 16 * (k & 1);
+                                uint32_t pair;
+                                asm("prmt.b32 %0, %1, %2, %3;" : "=r"(pair)
+                                    : "r"(kv_u32[w]), "r"(kv_u32[w + 8]), "r"(0x40 + 0x11 * (k >> 1)));
+                                uint32_t owned = cvt_bf16x2_e4m3x2_p112((uint16_t)pair);
+                            asm("shfl.sync.idx.b32 %0, %1, 0, 0x031f, 0xffffffff;" : "=r"(scp[0]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 4, 0x031f, 0xffffffff;" : "=r"(scp[1]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 8, 0x031f, 0xffffffff;" : "=r"(scp[2]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 12, 0x031f, 0xffffffff;" : "=r"(scp[3]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 16, 0x031f, 0xffffffff;" : "=r"(scp[4]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 20, 0x031f, 0xffffffff;" : "=r"(scp[5]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 24, 0x031f, 0xffffffff;" : "=r"(scp[6]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 28, 0x031f, 0xffffffff;" : "=r"(scp[7]) : "r"(owned));
+                            }
+                        } else {
                         unsigned int _kv_u32_reg_26[1];
                         {
                             const unsigned int* _smem_ptr = reinterpret_cast<const unsigned int*>(kv_u32);
@@ -3247,10 +3455,39 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                         asm("prmt.b32 %0, %1, %2, 0x0073;" : "=r"(_prmt_b32_87) : "r"(_kv_u32_reg_28[0]), "r"(_kv_u32_reg_29[0]));
                         uint32_t _bf16x2_from_e4m3x2_135 = cvt_bf16x2_e4m3x2_p112((uint16_t)(_prmt_b32_87 & 65535));
                         scp[7] = _bf16x2_from_e4m3x2_135;
+                        }
                         asm volatile("ldmatrix.sync.aligned.m16n16.x2.trans.shared.b8 {%0, %1, %2, %3}, [%4];\n"
                             : "=r"(vraw[0]), "=r"(vraw[1]), "=r"(vraw[2]), "=r"(vraw[3])
                             : "r"(kv_u8_addr + (unsigned int)((int)m_stage * 17408) + (unsigned int)vlane_x[0])
                             : "memory");
+                        if constexpr (kTunedRowPages) {
+                            {
+                            uint32_t v0[4];
+                            unpack_word<false>(vraw[0], v0[0], v0[2], v0[1], v0[3]);
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[0]) : "r"(v0[0]), "r"(scp[0]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[1]) : "r"(v0[1]), "r"(scp[1]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[2]) : "r"(v0[2]), "r"(scp[0]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[3]) : "r"(v0[3]), "r"(scp[1]));
+                            uint32_t v1[4];
+                            unpack_word<false>(vraw[1], v1[0], v1[2], v1[1], v1[3]);
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[4]) : "r"(v1[0]), "r"(scp[2]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[5]) : "r"(v1[1]), "r"(scp[3]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[6]) : "r"(v1[2]), "r"(scp[2]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[7]) : "r"(v1[3]), "r"(scp[3]));
+                            uint32_t v2[4];
+                            unpack_word<false>(vraw[2], v2[0], v2[2], v2[1], v2[3]);
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[8]) : "r"(v2[0]), "r"(scp[4]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[9]) : "r"(v2[1]), "r"(scp[5]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[10]) : "r"(v2[2]), "r"(scp[4]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[11]) : "r"(v2[3]), "r"(scp[5]));
+                            uint32_t v3[4];
+                            unpack_word<false>(vraw[3], v3[0], v3[2], v3[1], v3[3]);
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[12]) : "r"(v3[0]), "r"(scp[6]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[13]) : "r"(v3[1]), "r"(scp[7]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[14]) : "r"(v3[2]), "r"(scp[6]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[15]) : "r"(v3[3]), "r"(scp[7]));
+                            }
+                        } else {
                         uint32_t _bf16x2_from_e2m1x2_0;
                         {
                             uint32_t _e2m1_bf16x2 = cvt_bf16x2_e2m1x2_prescaled((uint16_t)((vraw[0] & 983055 | vraw[0] >> 4 & 15728880) & 255));
@@ -3379,6 +3616,7 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                         uint32_t _bf16x2_mul_111;
                         asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(_bf16x2_mul_111) : "r"(_bf16x2_from_e2m1x2_15), "r"(scp[7]));
                         vb[15] = _bf16x2_mul_111;
+                        }
                         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
                             : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
                             : "r"(pa[0]), "r"(pa[1]), "r"(pa[2]), "r"(pa[3]), "r"(vb[0]), "r"(vb[1]));
@@ -3403,6 +3641,24 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
                             : "+f"(acc[28]), "+f"(acc[(28) + 1]), "+f"(acc[(28) + 2]), "+f"(acc[(28) + 3])
                             : "r"(pa[0]), "r"(pa[1]), "r"(pa[2]), "r"(pa[3]), "r"(vb[14]), "r"(vb[(14) + 1]));
+                        if constexpr (kTunedRowPages) {
+                            {
+                                int k = lane_0 >> 2;
+                                int w = (int)m_stage * 4352 + psx_w + 1 + 16 * (k & 1);
+                                uint32_t pair;
+                                asm("prmt.b32 %0, %1, %2, %3;" : "=r"(pair)
+                                    : "r"(kv_u32[w]), "r"(kv_u32[w + 8]), "r"(0x40 + 0x11 * (k >> 1)));
+                                uint32_t owned = cvt_bf16x2_e4m3x2_p112((uint16_t)pair);
+                            asm("shfl.sync.idx.b32 %0, %1, 0, 0x031f, 0xffffffff;" : "=r"(scp[0]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 4, 0x031f, 0xffffffff;" : "=r"(scp[1]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 8, 0x031f, 0xffffffff;" : "=r"(scp[2]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 12, 0x031f, 0xffffffff;" : "=r"(scp[3]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 16, 0x031f, 0xffffffff;" : "=r"(scp[4]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 20, 0x031f, 0xffffffff;" : "=r"(scp[5]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 24, 0x031f, 0xffffffff;" : "=r"(scp[6]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 28, 0x031f, 0xffffffff;" : "=r"(scp[7]) : "r"(owned));
+                            }
+                        } else {
                         unsigned int _kv_u32_reg_30[1];
                         {
                             const unsigned int* _smem_ptr = reinterpret_cast<const unsigned int*>(kv_u32);
@@ -3463,10 +3719,39 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                         asm("prmt.b32 %0, %1, %2, 0x0073;" : "=r"(_prmt_b32_95) : "r"(_kv_u32_reg_32[0]), "r"(_kv_u32_reg_33[0]));
                         uint32_t _bf16x2_from_e4m3x2_143 = cvt_bf16x2_e4m3x2_p112((uint16_t)(_prmt_b32_95 & 65535));
                         scp[7] = _bf16x2_from_e4m3x2_143;
+                        }
                         asm volatile("ldmatrix.sync.aligned.m16n16.x2.trans.shared.b8 {%0, %1, %2, %3}, [%4];\n"
                             : "=r"(vraw[0]), "=r"(vraw[1]), "=r"(vraw[2]), "=r"(vraw[3])
                             : "r"(kv_u8_addr + (unsigned int)((int)m_stage * 17408) + (unsigned int)vlane_x[1])
                             : "memory");
+                        if constexpr (kTunedRowPages) {
+                            {
+                            uint32_t v0[4];
+                            unpack_word<false>(vraw[0], v0[0], v0[2], v0[1], v0[3]);
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[0]) : "r"(v0[0]), "r"(scp[0]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[1]) : "r"(v0[1]), "r"(scp[1]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[2]) : "r"(v0[2]), "r"(scp[0]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[3]) : "r"(v0[3]), "r"(scp[1]));
+                            uint32_t v1[4];
+                            unpack_word<false>(vraw[1], v1[0], v1[2], v1[1], v1[3]);
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[4]) : "r"(v1[0]), "r"(scp[2]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[5]) : "r"(v1[1]), "r"(scp[3]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[6]) : "r"(v1[2]), "r"(scp[2]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[7]) : "r"(v1[3]), "r"(scp[3]));
+                            uint32_t v2[4];
+                            unpack_word<false>(vraw[2], v2[0], v2[2], v2[1], v2[3]);
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[8]) : "r"(v2[0]), "r"(scp[4]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[9]) : "r"(v2[1]), "r"(scp[5]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[10]) : "r"(v2[2]), "r"(scp[4]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[11]) : "r"(v2[3]), "r"(scp[5]));
+                            uint32_t v3[4];
+                            unpack_word<false>(vraw[3], v3[0], v3[2], v3[1], v3[3]);
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[12]) : "r"(v3[0]), "r"(scp[6]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[13]) : "r"(v3[1]), "r"(scp[7]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[14]) : "r"(v3[2]), "r"(scp[6]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[15]) : "r"(v3[3]), "r"(scp[7]));
+                            }
+                        } else {
                         uint32_t _bf16x2_from_e2m1x2_16;
                         {
                             uint32_t _e2m1_bf16x2 = cvt_bf16x2_e2m1x2_prescaled((uint16_t)((vraw[0] & 983055 | vraw[0] >> 4 & 15728880) & 255));
@@ -3595,6 +3880,7 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                         uint32_t _bf16x2_mul_127;
                         asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(_bf16x2_mul_127) : "r"(_bf16x2_from_e2m1x2_31), "r"(scp[7]));
                         vb[15] = _bf16x2_mul_127;
+                        }
                         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
                             : "+f"(acc[32]), "+f"(acc[(32) + 1]), "+f"(acc[(32) + 2]), "+f"(acc[(32) + 3])
                             : "r"(pa[0]), "r"(pa[1]), "r"(pa[2]), "r"(pa[3]), "r"(vb[0]), "r"(vb[1]));
@@ -3623,6 +3909,24 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                             : "=r"(pa[0]), "=r"(pa[1]), "=r"(pa[2]), "=r"(pa[3])
                             : "r"(p_u8_addr + (unsigned int)p_base_byte + (unsigned int)((chunk_1 * 2 + hs_1 & 1) * 1280) + (unsigned int)((lane_0 & 15) * 80) + 32 + (unsigned int)((lane_0 >> 4 & 1) * 16))
                             : "memory");
+                        if constexpr (kTunedRowPages) {
+                            {
+                                int k = lane_0 >> 2;
+                                int w = (int)m_stage * 4352 + psx_w + 128 + 16 * (k & 1);
+                                uint32_t pair;
+                                asm("prmt.b32 %0, %1, %2, %3;" : "=r"(pair)
+                                    : "r"(kv_u32[w]), "r"(kv_u32[w + 8]), "r"(0x40 + 0x11 * (k >> 1)));
+                                uint32_t owned = cvt_bf16x2_e4m3x2_p112((uint16_t)pair);
+                            asm("shfl.sync.idx.b32 %0, %1, 0, 0x031f, 0xffffffff;" : "=r"(scp[0]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 4, 0x031f, 0xffffffff;" : "=r"(scp[1]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 8, 0x031f, 0xffffffff;" : "=r"(scp[2]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 12, 0x031f, 0xffffffff;" : "=r"(scp[3]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 16, 0x031f, 0xffffffff;" : "=r"(scp[4]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 20, 0x031f, 0xffffffff;" : "=r"(scp[5]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 24, 0x031f, 0xffffffff;" : "=r"(scp[6]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 28, 0x031f, 0xffffffff;" : "=r"(scp[7]) : "r"(owned));
+                            }
+                        } else {
                         unsigned int _kv_u32_reg_34[1];
                         {
                             const unsigned int* _smem_ptr = reinterpret_cast<const unsigned int*>(kv_u32);
@@ -3683,10 +3987,39 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                         asm("prmt.b32 %0, %1, %2, 0x0073;" : "=r"(_prmt_b32_103) : "r"(_kv_u32_reg_36[0]), "r"(_kv_u32_reg_37[0]));
                         uint32_t _bf16x2_from_e4m3x2_151 = cvt_bf16x2_e4m3x2_p112((uint16_t)(_prmt_b32_103 & 65535));
                         scp[7] = _bf16x2_from_e4m3x2_151;
+                        }
                         asm volatile("ldmatrix.sync.aligned.m16n16.x2.trans.shared.b8 {%0, %1, %2, %3}, [%4];\n"
                             : "=r"(vraw[0]), "=r"(vraw[1]), "=r"(vraw[2]), "=r"(vraw[3])
                             : "r"(kv_u8_addr + (unsigned int)((int)m_stage * 17408 + 4096) + (unsigned int)vlane_x[0])
                             : "memory");
+                        if constexpr (kTunedRowPages) {
+                            {
+                            uint32_t v0[4];
+                            unpack_word<false>(vraw[0], v0[0], v0[2], v0[1], v0[3]);
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[0]) : "r"(v0[0]), "r"(scp[0]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[1]) : "r"(v0[1]), "r"(scp[1]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[2]) : "r"(v0[2]), "r"(scp[0]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[3]) : "r"(v0[3]), "r"(scp[1]));
+                            uint32_t v1[4];
+                            unpack_word<false>(vraw[1], v1[0], v1[2], v1[1], v1[3]);
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[4]) : "r"(v1[0]), "r"(scp[2]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[5]) : "r"(v1[1]), "r"(scp[3]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[6]) : "r"(v1[2]), "r"(scp[2]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[7]) : "r"(v1[3]), "r"(scp[3]));
+                            uint32_t v2[4];
+                            unpack_word<false>(vraw[2], v2[0], v2[2], v2[1], v2[3]);
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[8]) : "r"(v2[0]), "r"(scp[4]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[9]) : "r"(v2[1]), "r"(scp[5]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[10]) : "r"(v2[2]), "r"(scp[4]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[11]) : "r"(v2[3]), "r"(scp[5]));
+                            uint32_t v3[4];
+                            unpack_word<false>(vraw[3], v3[0], v3[2], v3[1], v3[3]);
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[12]) : "r"(v3[0]), "r"(scp[6]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[13]) : "r"(v3[1]), "r"(scp[7]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[14]) : "r"(v3[2]), "r"(scp[6]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[15]) : "r"(v3[3]), "r"(scp[7]));
+                            }
+                        } else {
                         uint32_t _bf16x2_from_e2m1x2_32;
                         {
                             uint32_t _e2m1_bf16x2 = cvt_bf16x2_e2m1x2_prescaled((uint16_t)((vraw[0] & 983055 | vraw[0] >> 4 & 15728880) & 255));
@@ -3815,6 +4148,7 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                         uint32_t _bf16x2_mul_143;
                         asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(_bf16x2_mul_143) : "r"(_bf16x2_from_e2m1x2_47), "r"(scp[7]));
                         vb[15] = _bf16x2_mul_143;
+                        }
                         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
                             : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
                             : "r"(pa[0]), "r"(pa[1]), "r"(pa[2]), "r"(pa[3]), "r"(vb[0]), "r"(vb[1]));
@@ -3839,6 +4173,24 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
                             : "+f"(acc[28]), "+f"(acc[(28) + 1]), "+f"(acc[(28) + 2]), "+f"(acc[(28) + 3])
                             : "r"(pa[0]), "r"(pa[1]), "r"(pa[2]), "r"(pa[3]), "r"(vb[14]), "r"(vb[(14) + 1]));
+                        if constexpr (kTunedRowPages) {
+                            {
+                                int k = lane_0 >> 2;
+                                int w = (int)m_stage * 4352 + psx_w + 129 + 16 * (k & 1);
+                                uint32_t pair;
+                                asm("prmt.b32 %0, %1, %2, %3;" : "=r"(pair)
+                                    : "r"(kv_u32[w]), "r"(kv_u32[w + 8]), "r"(0x40 + 0x11 * (k >> 1)));
+                                uint32_t owned = cvt_bf16x2_e4m3x2_p112((uint16_t)pair);
+                            asm("shfl.sync.idx.b32 %0, %1, 0, 0x031f, 0xffffffff;" : "=r"(scp[0]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 4, 0x031f, 0xffffffff;" : "=r"(scp[1]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 8, 0x031f, 0xffffffff;" : "=r"(scp[2]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 12, 0x031f, 0xffffffff;" : "=r"(scp[3]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 16, 0x031f, 0xffffffff;" : "=r"(scp[4]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 20, 0x031f, 0xffffffff;" : "=r"(scp[5]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 24, 0x031f, 0xffffffff;" : "=r"(scp[6]) : "r"(owned));
+                            asm("shfl.sync.idx.b32 %0, %1, 28, 0x031f, 0xffffffff;" : "=r"(scp[7]) : "r"(owned));
+                            }
+                        } else {
                         unsigned int _kv_u32_reg_38[1];
                         {
                             const unsigned int* _smem_ptr = reinterpret_cast<const unsigned int*>(kv_u32);
@@ -3899,10 +4251,39 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                         asm("prmt.b32 %0, %1, %2, 0x0073;" : "=r"(_prmt_b32_111) : "r"(_kv_u32_reg_40[0]), "r"(_kv_u32_reg_41[0]));
                         uint32_t _bf16x2_from_e4m3x2_159 = cvt_bf16x2_e4m3x2_p112((uint16_t)(_prmt_b32_111 & 65535));
                         scp[7] = _bf16x2_from_e4m3x2_159;
+                        }
                         asm volatile("ldmatrix.sync.aligned.m16n16.x2.trans.shared.b8 {%0, %1, %2, %3}, [%4];\n"
                             : "=r"(vraw[0]), "=r"(vraw[1]), "=r"(vraw[2]), "=r"(vraw[3])
                             : "r"(kv_u8_addr + (unsigned int)((int)m_stage * 17408 + 4096) + (unsigned int)vlane_x[1])
                             : "memory");
+                        if constexpr (kTunedRowPages) {
+                            {
+                            uint32_t v0[4];
+                            unpack_word<false>(vraw[0], v0[0], v0[2], v0[1], v0[3]);
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[0]) : "r"(v0[0]), "r"(scp[0]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[1]) : "r"(v0[1]), "r"(scp[1]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[2]) : "r"(v0[2]), "r"(scp[0]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[3]) : "r"(v0[3]), "r"(scp[1]));
+                            uint32_t v1[4];
+                            unpack_word<false>(vraw[1], v1[0], v1[2], v1[1], v1[3]);
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[4]) : "r"(v1[0]), "r"(scp[2]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[5]) : "r"(v1[1]), "r"(scp[3]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[6]) : "r"(v1[2]), "r"(scp[2]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[7]) : "r"(v1[3]), "r"(scp[3]));
+                            uint32_t v2[4];
+                            unpack_word<false>(vraw[2], v2[0], v2[2], v2[1], v2[3]);
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[8]) : "r"(v2[0]), "r"(scp[4]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[9]) : "r"(v2[1]), "r"(scp[5]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[10]) : "r"(v2[2]), "r"(scp[4]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[11]) : "r"(v2[3]), "r"(scp[5]));
+                            uint32_t v3[4];
+                            unpack_word<false>(vraw[3], v3[0], v3[2], v3[1], v3[3]);
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[12]) : "r"(v3[0]), "r"(scp[6]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[13]) : "r"(v3[1]), "r"(scp[7]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[14]) : "r"(v3[2]), "r"(scp[6]));
+                            asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(vb[15]) : "r"(v3[3]), "r"(scp[7]));
+                            }
+                        } else {
                         uint32_t _bf16x2_from_e2m1x2_48;
                         {
                             uint32_t _e2m1_bf16x2 = cvt_bf16x2_e2m1x2_prescaled((uint16_t)((vraw[0] & 983055 | vraw[0] >> 4 & 15728880) & 255));
@@ -4031,6 +4412,7 @@ decode_body(__nv_bfloat16* __restrict__ q, uint8_t* __restrict__ kv_cache, int* 
                         uint32_t _bf16x2_mul_159;
                         asm volatile("mul.rn.bf16x2 %0, %1, %2;" : "=r"(_bf16x2_mul_159) : "r"(_bf16x2_from_e2m1x2_63), "r"(scp[7]));
                         vb[15] = _bf16x2_mul_159;
+                        }
                         asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
                             : "+f"(acc[32]), "+f"(acc[(32) + 1]), "+f"(acc[(32) + 2]), "+f"(acc[(32) + 3])
                             : "r"(pa[0]), "r"(pa[1]), "r"(pa[2]), "r"(pa[3]), "r"(vb[0]), "r"(vb[1]));
@@ -5527,6 +5909,13 @@ cudaError_t launch(const DecodeArgs& a, dim3 grid, cudaStream_t stream) {
   static const cudaError_t smem_status = OptInDynamicSmem(reinterpret_cast<const void*>(&fold_dual_tl_ip_e2f_heads_h32_64_96_128::fold::decode_body<64>), 96384);
   if (smem_status != cudaSuccess) return smem_status;
   fold_dual_tl_ip_e2f_heads_h32_64_96_128::fold::decode_body<64><<<grid, 384, 96384, stream>>>(a.q, a.kv_cache, a.indices, a.extra_kv_cache, a.extra_indices, a.topk_length, a.extra_topk_length, a.attn_sink, a.output, a.out_lse, a.mid_out, a.mid_lse, a.topk, a.extra_topk, a.page_size, a.page_stride_bytes, a.extra_page_size, a.extra_page_stride_bytes, a.scratch_split_stride, a.chunks_per_block, a.sm_scale, a.lse_scale, a.write_direct, a.hb_major);
+  return cudaGetLastError();
+}
+
+cudaError_t launch_tuned_row_pages(const DecodeArgs& a, dim3 grid, cudaStream_t stream) {
+  static const cudaError_t smem_status = OptInDynamicSmem(reinterpret_cast<const void*>(&fold_dual_tl_ip_e2f_heads_h32_64_96_128::fold::decode_body<64, true>), 96384);
+  if (smem_status != cudaSuccess) return smem_status;
+  fold_dual_tl_ip_e2f_heads_h32_64_96_128::fold::decode_body<64, true><<<grid, 384, 96384, stream>>>(a.q, a.kv_cache, a.indices, a.extra_kv_cache, a.extra_indices, a.topk_length, a.extra_topk_length, a.attn_sink, a.output, a.out_lse, a.mid_out, a.mid_lse, a.topk, a.extra_topk, a.page_size, a.page_stride_bytes, a.extra_page_size, a.extra_page_stride_bytes, a.scratch_split_stride, a.chunks_per_block, a.sm_scale, a.lse_scale, a.write_direct, a.hb_major);
   return cudaGetLastError();
 }
 
