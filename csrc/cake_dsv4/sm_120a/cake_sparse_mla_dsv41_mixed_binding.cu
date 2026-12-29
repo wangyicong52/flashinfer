@@ -175,7 +175,10 @@ void cake_sparse_mla_sm120_dsv41_mixed_decode(TensorView q, TensorView kv_cache,
                           page_size == 1 && extra_page_size == 1 &&
                           page_stride_bytes == 528 && extra_page_stride_bytes == 288 &&
                           ((tokens == 32 && chunks_per_block == 3 && num_splits == 4) ||
-                           (tokens == 40 && chunks_per_block == 10 && num_splits == 1))), ValueError)
+                           (tokens == 40 && chunks_per_block == 10 && num_splits == 1) ||
+                           (tokens >= 128 && tokens <= 2048 &&
+                            ((chunks_per_block == 10 && num_splits == 1) ||
+                             (chunks_per_block == 5 && num_splits == 2))))), ValueError)
       << "tuned Cake body requires the H64 TK300 row-page geometry and split plan";
   const float* sink = nullptr;
   if (attn_sink.has_value()) {

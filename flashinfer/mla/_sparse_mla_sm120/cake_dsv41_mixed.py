@@ -1171,12 +1171,19 @@ def _tk300_tuning_enabled() -> bool:
 
 def _tk300_decode_body(call: _DecodeCall) -> int:
     q, plan = call.q, call.plan
+    rows = q.shape[0]
+    layout = plan.chunks_per_block, plan.num_splits
+    prefill = (
+        128 <= rows <= 2048
+        and call.auto_variant
+        and layout in ((10, 1), (5, 2))
+        and _device_facts(q.device).num_sms == 110
+    )
     # CUDA 13.2 can pick a different stock body on the 110-SM TK300.
     # The tuned binding needs the same split layout and merge body in either case.
     if (
         plan.merge_body == 7
-        and (q.shape[0], plan.chunks_per_block, plan.num_splits)
-        in ((32, 3, 4), (40, 10, 1))
+        and (prefill or (rows, *layout) in ((32, 3, 4), (40, 10, 1)))
         and tuple(q.shape[1:]) == (64, 512)
         and call.indices.shape[-1] == 128
         and call.extra_indices is not None
@@ -1255,6 +1262,13 @@ def _launch_decode(
     else:
         mid_out = None
         mid_lse = None
+    body = _tk300_decode_body(call)
+    # Keep both 32-head CTAs on the same token together when sweeping Q
+    # between them would evict the gathered cache rows from L2.
+    hb_major = plan.hb_major
+    if body == -2 and num_tokens >= 128:
+        l2 = torch.cuda.get_device_properties(q.device).L2_cache_size
+        hb_major = 0 < l2 < q.nbytes
     get_cake_sparse_mla_sm120_dsv41_mixed_module().decode(
         q,
         call.kv_flat,
@@ -1273,9 +1287,9 @@ def _launch_decode(
         call.extra_page_size,
         call.extra_page_stride,
         plan.chunks_per_block,
-        _tk300_decode_body(call),
+        body,
         plan.merge_body,
-        plan.hb_major,
+        hb_major,
         float(sm_scale),
         float(lse_scale),
         _resolve_enable_pdl(enable_pdl, q.device),
